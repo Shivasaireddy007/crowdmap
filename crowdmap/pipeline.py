@@ -62,7 +62,7 @@ class Pipeline:
                 if status == ACCEPTED:
                     if not obs.trace_id:
                         obs = obs.model_copy(update={"trace_id": uuid.uuid4().hex})
-                    tile = tile_of(obs.lat, obs.lon)
+                    tile = tile_of(*obs.anchor)
                     self.obs_log.produce(tile, (tile, now, obs))
                     ack.accepted.append(obs.seq_no)
                     self.counters["ingest_accepted"] += 1

@@ -4,11 +4,12 @@ gRPC/MQTT transport.)
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .auth import Principal
 from .models import Observation, UploadAck
 from .policy import FeatureType
+from .roadgraph import build_graph, nearest_node, shortest_path
 
 SAFETY_TYPES = {FeatureType.ROAD_CLOSURE, FeatureType.OBSTACLE}
 
@@ -61,13 +62,14 @@ class VehicleAgent:
                 attributes: Optional[Dict[str, str]] = None, negative: bool = False,
                 heading: Optional[float] = None, lane_index: Optional[int] = None,
                 target_feature_id: Optional[str] = None,
+                geometry: Optional[List[Tuple[float, float]]] = None,
                 event_time: Optional[float] = None) -> Observation:
         obs = Observation(
             vehicle_id=self.vehicle_id, seq_no=self.next_seq,
             event_time=self.clock() if event_time is None else event_time,
             lat=lat, lon=lon, heading=heading, type=type, attributes=attributes or {},
             confidence=confidence, negative=negative, lane_index=lane_index,
-            target_feature_id=target_feature_id,
+            target_feature_id=target_feature_id, geometry=geometry,
             priority=0 if type in SAFETY_TYPES else 1, sw_version="perception-3.2")
         self.next_seq += 1
         self.outbox.append(obs)
@@ -124,3 +126,13 @@ class VehicleAgent:
     def features(self, type: Optional[FeatureType] = None) -> List[Dict[str, Any]]:
         out = [f for t in self.local_map.values() for f in t["features"].values()]
         return [f for f in out if type is None or f["type"] == type.value]
+
+    # ----------------------------------------------------------------- route
+    def route(self, start: Tuple[float, float], end: Tuple[float, float]
+              ) -> Optional[Dict[str, Any]]:
+        """Plan on the *local* map: this is how a vehicle consumes map updates."""
+        graph = build_graph(self.features())
+        src, dst = nearest_node(graph, *start), nearest_node(graph, *end)
+        if src is None or dst is None:
+            return None
+        return shortest_path(graph, src, dst)

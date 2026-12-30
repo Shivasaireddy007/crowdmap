@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from .geo import midpoint
 from .policy import FeatureType, Lifecycle
 
 
@@ -28,13 +29,30 @@ class Observation(BaseModel):
     negative: bool = Field(False, description="Passed here and did NOT see this feature type")
     target_feature_id: Optional[str] = None
     lane_index: Optional[int] = Field(None, ge=0, le=16)
+    geometry: Optional[List[Tuple[float, float]]] = Field(
+        None, min_length=2, max_length=500,
+        description="Polyline [[lat, lon], ...] for ROAD_GEOMETRY / LANE_MARKING")
     priority: int = Field(1, ge=0, le=2, description="0 = safety-critical, 2 = bulk")
     trace_id: Optional[str] = None
     sw_version: Optional[str] = None
 
+    @field_validator("geometry")
+    @classmethod
+    def _valid_polyline(cls, v):
+        if v is not None:
+            for lat, lon in v:
+                if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                    raise ValueError("polyline coordinate out of range")
+        return v
+
     @property
     def obs_id(self) -> str:
         return f"{self.vehicle_id}:{self.seq_no}"
+
+    @property
+    def anchor(self) -> Tuple[float, float]:
+        """Where the observed feature is: polyline midpoint, else the reported point."""
+        return midpoint(self.geometry) if self.geometry else (self.lat, self.lon)
 
 
 class ObservationBatch(BaseModel):
@@ -96,6 +114,7 @@ class Proposal:
     reason: str = ""
     decided_by: str = ""
     track_id: str = ""
+    geometry: Optional[List[Tuple[float, float]]] = None
 
 
 @dataclass

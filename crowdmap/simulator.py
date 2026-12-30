@@ -13,6 +13,7 @@ from .geo import offset, tile_id
 from .models import FeatureStatus
 from .pipeline import Pipeline
 from .policy import FeatureType
+from .roadgraph import build_graph
 from .validation import ServiceArea
 from .vehicle import InProcessTransport, VehicleAgent
 
@@ -53,17 +54,53 @@ def run(verbose: bool = True) -> Dict[str, Any]:
     def at(minutes: float) -> None:
         clock.set(T0 + minutes * MIN)
 
-    closure = offset(*CENTER, 0, 120)          # 120 m east of the centre
+    closure = offset(*CENTER, 0, 120)          # 120 m east, on the main road A-B
     sign = offset(*CENTER, 300, 0)             # 300 m north
     pothole = offset(*CENTER, -200, 50)
     obstacle = offset(*CENTER, 0, -250)
     tile = tile_id(*closure)
 
+    # 0. Mapping: road geometry + connectivity + lane-level info, built from
+    #    noisy polylines traced by 5 vehicles (some driving the other way).
+    A, B = CENTER, offset(*CENTER, 0, 240)
+    C, D = offset(*CENTER, 150, 0), offset(*CENTER, 150, 240)
+    roads = {"A-B": (A, B, "2"), "A-C": (A, C, "1"), "C-D": (C, D, "1"), "D-B": (D, B, "1")}
+
+    def trace(p, q, lateral_m, reverse):
+        pts = [offset(p[0] + (q[0] - p[0]) * k / 4, p[1] + (q[1] - p[1]) * k / 4,
+                      lateral_m, lateral_m) for k in range(5)]
+        return pts[::-1] if reverse else pts
+
+    for k, (vid, noise) in enumerate([("m1", 1.5), ("m2", -2.0), ("m3", 0.5),
+                                      ("m4", -1.0), ("m5", 2.5)]):
+        for j, (name, (p, q, lanes)) in enumerate(roads.items()):
+            clock.set(T0 - 40 * MIN + (k * 4 + j) * MIN)
+            line = trace(p, q, noise, reverse=(k % 2 == 1))
+            v(vid).observe(FeatureType.ROAD_GEOMETRY, *line[0], geometry=line,
+                           attributes={"lanes": lanes, "name": name})
+        clock.set(T0 - 15 * MIN + k * MIN)
+        if k < 3:   # lane-level: dashed centre line on the main road (lane 1)
+            v(vid).observe(FeatureType.LANE_MARKING, *A, geometry=trace(A, B, noise, False),
+                           attributes={"style": "dashed"}, lane_index=1)
+        v(vid).flush(); pipe.pump()
+
+    bbox = (CENTER[1] - .01, CENTER[0] - .01, CENTER[1] + .01, CENTER[0] + .01)
+    tiles = sorted({tile_id(*p) for p in (A, B, C, D, closure)})
+
     # A subscribed vehicle that will consume the map updates.
+    at(0)
     sub = v("v-sub")
-    sub.sync_tile(tile)
-    pipe.hub.subscribe("v-sub", sub.on_delta, [tile])
-    say(f"[setup] v-sub subscribed to tile {tile} (local version {sub.local_map[tile]['version']})")
+    for t in tiles:
+        sub.sync_tile(t)
+    pipe.hub.subscribe("v-sub", sub.on_delta, tiles)
+    graph = build_graph(sub.features())
+    main = [e for e in graph["edges"] if e["length_m"] > 200 and e["lanes"] == 2][0]
+    say(f"[t-40m] 5 mapping vehicles traced 4 roads -> graph: {len(graph['nodes'])} intersections, "
+        f"{len(graph['edges'])} roads; main road lanes={main['lanes']}, "
+        f"lane markings={[(m['lane_index'], m['style']) for m in main['lane_markings']]}")
+    route = sub.route(A, B)
+    say(f"[setup] v-sub subscribed to {tiles}; route A->B = {route['cost_m']} m "
+        f"over {len(route['edges'])} road(s)")
 
     # 1. First sighting of a closure -> PROVISIONAL fast-path
     at(0)
@@ -71,6 +108,9 @@ def run(verbose: bool = True) -> Dict[str, Any]:
     v("v1").flush(); pipe.pump()
     c = sub.features(FeatureType.ROAD_CLOSURE)
     say(f"[t+0m] v1 reports closure -> v-sub sees: {[(f['status'], f['confidence']) for f in c]}")
+    route = sub.route(A, B)
+    say(f"         v-sub reroutes A->B = {route['cost_m']} m over {len(route['edges'])} roads "
+        "(avoids the possibly-closed main road)")
     closure_id = c[0]["feature_id"]
 
     # 2. Second vehicle; its ack is lost, it retries -> duplicate, then CONFIRMED
@@ -128,7 +168,8 @@ def run(verbose: bool = True) -> Dict[str, Any]:
                        target_feature_id=closure_id)
         v(vid).flush(); pipe.pump()
     say(f"[t+93m] 3 vehicles pass without seeing it -> v-sub closures: "
-        f"{sub.features(FeatureType.ROAD_CLOSURE)}")
+        f"{sub.features(FeatureType.ROAD_CLOSURE)}; route A->B back to "
+        f"{sub.route(A, B)['cost_m']} m")
 
     # 8. v7 comes back online: its old sighting must not re-close the road
     at(100)
@@ -158,16 +199,15 @@ def run(verbose: bool = True) -> Dict[str, Any]:
     for h in hist:
         say(f"   v{h['version']} {h['change_type']:<7} {h['status']:<11} "
             f"evidence={len(h['evidence'])} obs  reason='{h['reason']}'")
-    bbox = (CENTER[1] - .01, CENTER[0] - .01, CENTER[1] + .01, CENTER[0] + .01)
     then = pipe.store.as_of(*bbox, T0 + 30 * MIN)
-    say(f"[as-of t+30m] {[(f['type'], f['status']) for f in then]}")
-    say(f"[sync] v-sub tile version={sub.local_map[tile]['version']} "
-        f"(server {pipe.store.tile_version(tile)}), gap repairs={sub.gap_repairs}")
+    say(f"[as-of t+30m] {sorted((f['type'], f['status']) for f in then)}")
+    say(f"[sync] v-sub tile versions={[sub.local_map[t]['version'] for t in tiles]} "
+        f"(server {[pipe.store.tile_version(t) for t in tiles]}), gap repairs={sub.gap_repairs}")
     m = pipe.metrics()
     if verbose:
         print("[metrics]", json.dumps({k: m[k] for k in ("counters", "fusion", "lag")}, indent=1))
 
-    return {"pipeline": pipe, "subscriber": sub, "closure_id": closure_id,
+    return {"pipeline": pipe, "subscriber": sub, "closure_id": closure_id, "tiles": tiles,
             "sign_id": sign_id, "log": out, "tile": tile}
 
 

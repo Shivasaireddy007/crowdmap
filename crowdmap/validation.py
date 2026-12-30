@@ -12,7 +12,7 @@ from typing import Callable, Dict, Optional, Tuple
 from .auth import Principal
 from .geo import haversine_m
 from .models import Observation
-from .policy import POLICIES
+from .policy import POLICIES, FeatureType
 
 ACCEPTED = "accepted"
 DUPLICATE = "duplicate"
@@ -75,6 +75,8 @@ class Validator:
             return REJECTED, "out_of_service_area"
         if obs.confidence < policy.min_confidence:
             return REJECTED, "low_confidence"
+        if obs.type == FeatureType.ROAD_GEOMETRY and not obs.negative and not obs.geometry:
+            return REJECTED, "geometry_required"
         if not self._plausible_motion(obs):
             return REJECTED, "implausible_motion"
 

@@ -24,7 +24,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from .geo import haversine_m, heading_diff_deg, tile_id as tile_of
+from .geo import (Polyline, haversine_m, heading_diff_deg, midpoint, point_to_polyline_m,
+                  polyline_distance_m, resample, tile_id as tile_of)
 from .models import ChangeType, FeatureStatus, Observation, Proposal
 from .policy import POLICIES, RULE_VERSION, FeatureType, Policy
 from .validation import LRUSet
@@ -45,6 +46,10 @@ def _sigmoid(x: float) -> float:
 
 def _h(*parts: str) -> str:
     return hashlib.sha1(":".join(parts).encode()).hexdigest()[:16]
+
+
+def _poly(g) -> Optional[Polyline]:
+    return [tuple(p) for p in g] if g else None
 
 
 def _neighbour_tiles(tile: str) -> List[str]:
@@ -79,6 +84,8 @@ class Track:
     pinned_attrs: Dict[str, str] = field(default_factory=dict)     # operator overrides
     published_lat: float = 0.0
     published_lon: float = 0.0
+    geometry: Optional[Polyline] = None          # fused polyline (resampled)
+    published_geometry: Optional[Polyline] = None
     seq: int = 0
     retired_at: Optional[float] = None
 
@@ -151,7 +158,9 @@ class FusionEngine:
                        t_ref=f["last_observed_at"], pos_weight=1.0,
                        status=FeatureStatus(f["status"]), feature_id=f["feature_id"],
                        published_attrs=dict(f["attributes"]),
-                       published_lat=f["lat"], published_lon=f["lon"], seq=f["version"])
+                       published_lat=f["lat"], published_lon=f["lon"], seq=f["version"],
+                       geometry=_poly(f.get("geometry")),
+                       published_geometry=_poly(f.get("geometry")))
             self._index(tr)
 
     # ------------------------------------------------------------ indexing
@@ -173,7 +182,12 @@ class FusionEngine:
     def _matches(self, tr: Track, obs: Observation, use_heading: bool) -> Optional[float]:
         if tr.type != obs.type:
             return None
-        d = haversine_m(tr.lat, tr.lon, obs.lat, obs.lon)
+        if tr.geometry and obs.geometry:
+            d = polyline_distance_m(tr.geometry, obs.geometry)[0]
+        elif tr.geometry:
+            d = point_to_polyline_m(obs.lat, obs.lon, tr.geometry)
+        else:
+            d = haversine_m(tr.lat, tr.lon, *obs.anchor)
         if d > tr.policy.gate_m:
             return None
         if use_heading and tr.heading is not None and obs.heading is not None \
@@ -203,7 +217,7 @@ class FusionEngine:
             return []
         self.processed.add(obs.obs_id)
         wm = self.watermarks[partition] = max(self.watermarks[partition], obs.event_time)
-        tile = tile_of(obs.lat, obs.lon)
+        tile = tile_of(*obs.anchor)
         if obs.negative:
             return self._negative(obs, tile, wm)
         return self._positive(obs, tile, wm)
@@ -219,7 +233,7 @@ class FusionEngine:
                 self.counters["stale_after_retire"] += 1
                 return []
             tr = Track(track_id="trk-" + _h(obs.obs_id), type=obs.type, tile_id=tile,
-                       lat=obs.lat, lon=obs.lon, heading=obs.heading,
+                       lat=obs.anchor[0], lon=obs.anchor[1], heading=obs.heading,
                        lane_index=obs.lane_index, first_seen=obs.event_time,
                        last_seen=obs.event_time, t_ref=obs.event_time)
             self._index(tr)
@@ -233,10 +247,24 @@ class FusionEngine:
 
         w = self.trust(obs.vehicle_id)
         tr.add_evidence(w * _logit(obs.confidence), obs.event_time)
-        # Position: inverse-variance weighted centroid.
+        # Position: inverse-variance weighted centroid (points) or per-vertex
+        # weighted average of resampled polylines (road geometry, lane lines).
         pw = w / (obs.accuracy_m ** 2)
-        tr.lat = (tr.lat * tr.pos_weight + obs.lat * pw) / (tr.pos_weight + pw)
-        tr.lon = (tr.lon * tr.pos_weight + obs.lon * pw) / (tr.pos_weight + pw)
+        if obs.geometry:
+            g = resample(obs.geometry)
+            if tr.geometry is None:
+                tr.geometry = g
+            else:
+                if polyline_distance_m(tr.geometry, g)[1]:
+                    g = g[::-1]                       # traced in the other direction
+                W = tr.pos_weight
+                tr.geometry = [((a[0] * W + b[0] * pw) / (W + pw), (a[1] * W + b[1] * pw) / (W + pw))
+                               for a, b in zip(tr.geometry, g)]
+            tr.lat, tr.lon = midpoint(tr.geometry)
+        else:
+            a_lat, a_lon = obs.anchor
+            tr.lat = (tr.lat * tr.pos_weight + a_lat * pw) / (tr.pos_weight + pw)
+            tr.lon = (tr.lon * tr.pos_weight + a_lon * pw) / (tr.pos_weight + pw)
         tr.pos_weight += pw
         if tr.heading is None:
             tr.heading = obs.heading
@@ -299,6 +327,8 @@ class FusionEngine:
                     and weight[winner] >= ATTR_CHANGE_MARGIN * weight.get(current, 0.0) \
                     and count[winner] >= tr.policy.confirm_min_vehicles:
                 result[key] = winner
+        if tr.lane_index is not None:
+            result["lane_index"] = str(tr.lane_index)      # lane-level features
         result.update(tr.pinned_attrs)
         return result
 
@@ -316,7 +346,8 @@ class FusionEngine:
             attributes=attrs, confidence=round(conf, 4), event_time=t,
             first_seen=tr.first_seen, last_seen=tr.last_seen,
             evidence=list(tr.evidence), trace_ids=list(tr.trace_ids),
-            reason=reason, decided_by=RULE_VERSION, track_id=tr.track_id)
+            reason=reason, decided_by=RULE_VERSION, track_id=tr.track_id,
+            geometry=[(round(a, 7), round(b, 7)) for a, b in tr.geometry] if tr.geometry else None)
 
     def _decide(self, tr: Track, now: float, cause_t: float) -> List[Proposal]:
         pol = tr.policy
@@ -337,6 +368,7 @@ class FusionEngine:
             attrs = self._resolve_attrs(tr, for_update=False)
             tr.status, tr.published_attrs = status, attrs
             tr.published_lat, tr.published_lon = tr.lat, tr.lon
+            tr.published_geometry = tr.geometry
             if status == FeatureStatus.CONFIRMED:
                 self._reward(tr)
             return [self._proposal(tr, ChangeType.CREATE, status, attrs, conf, cause_t, why)]
@@ -353,12 +385,17 @@ class FusionEngine:
         attrs = self._resolve_attrs(tr, for_update=True)
         if attrs != tr.published_attrs:
             reasons.append(f"attributes {tr.published_attrs} -> {attrs}")
-        if haversine_m(tr.lat, tr.lon, tr.published_lat, tr.published_lon) > pol.move_update_m:
-            reasons.append("position refined")
+        if tr.geometry and tr.published_geometry:
+            moved = polyline_distance_m(tr.geometry, tr.published_geometry)[0]
+        else:
+            moved = haversine_m(tr.lat, tr.lon, tr.published_lat, tr.published_lon)
+        if moved > pol.move_update_m:
+            reasons.append("geometry refined")
         if not reasons:
             return []
         tr.status, tr.published_attrs = status, attrs
         tr.published_lat, tr.published_lon = tr.lat, tr.lon
+        tr.published_geometry = tr.geometry
         return [self._proposal(tr, ChangeType.UPDATE, status, attrs, conf, cause_t,
                                "; ".join(reasons))]
 

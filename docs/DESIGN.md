@@ -124,7 +124,7 @@ flowchart LR
 | **Map State Writer** | Applies a proposal in one transaction: feature row, version row, tile version, outbox row. Idempotent on proposal ID. | Partition-owned |
 | **Distribution** | Pushes deltas on `tiles/{tile_id}` topics. Serves catch-up on subscribe. | Session state in Redis |
 | **Tile builder** | Rebuilds tile snapshots (MVT/protobuf), writes them to S3, invalidates the CDN | Yes |
-| **Map Query API** | Region queries, tile deltas, history and time-travel, admin override | Yes |
+| **Map Query API** | Region queries, tile deltas, history and time-travel, road graph and routing, admin override | Yes |
 
 ---
 
@@ -222,6 +222,8 @@ message UploadAck {
 | GET | `/v1/features/{id}` | Current state |
 | GET | `/v1/features/{id}/history` | All versions, with contributing observation IDs and the rule that decided each change |
 | GET | `/v1/map/as-of?bbox=…&ts=…` | Time-travel: the map as it was at time `ts` |
+| GET | `/v1/graph?bbox=…` | Road connectivity: intersections, roads (lanes, speed limit, lane markings, hazards, closure status) and adjacency over passable roads |
+| GET | `/v1/route?bbox=…&from=lat,lon&to=lat,lon` | Shortest passable route; avoids CLOSED roads and penalises POSSIBLY_CLOSED ones |
 
 ### 4.3 Subscriptions (push)
 
@@ -364,6 +366,31 @@ An observation joins the **best existing track** that meets all of these conditi
 - same lane index, where present
 
 If no track qualifies, a new **candidate** track is created. In production, association runs on the map-matched `edge_id` first, which makes it O(1) per edge, and then on distance.
+
+**Polyline features** (road geometry, lane markings):
+- Both lines are resampled to 16 evenly spaced points.
+- Distance is the mean point-to-point distance, trying both directions, because vehicles trace a road either way.
+- Fusion is a per-vertex weighted average, oriented to match the existing line.
+- A point observation, such as a negative sighting, is matched to a polyline by point-to-line distance.
+
+### 6.3a Road connectivity and lane-level information
+
+Confirmed `ROAD_GEOMETRY` polylines become **edges** of a road graph. Their endpoints are snapped together within 12 m into shared **nodes** (intersections), and this snapping is what gives the map connectivity.
+
+Live features are attached to the road they lie on, within 25 m:
+- closures: the road becomes **CLOSED** when confirmed, or **POSSIBLY_CLOSED** when provisional
+- hazards: obstacles, construction, potholes
+- the nearest speed limit
+- lane-level data: the lane count from the road's attributes, and lane markings keyed by `lane_index`
+
+Routing works as follows:
+- CLOSED roads are removed from the adjacency list.
+- POSSIBLY_CLOSED roads cost 5× their length.
+- One-way roads are traversed in one direction only.
+
+A vehicle runs the same graph build on its **local** map. So "consuming an update" means the vehicle reroutes as soon as the closure delta arrives.
+
+In production, the tile builder materialises the graph per tile and feeds the routing engine. New road segments go through the strictest policy: five or more vehicles, and optionally human review.
 
 ### 6.4 Evidence model
 
@@ -588,12 +615,20 @@ The prototype implements the **core logic of the whole flow** in one Python proc
 | Kafka (partitioned by tile, offsets, replay) | `PartitionedLog` | `crowdmap/bus.py` |
 | Flink fusion job | `FusionEngine` (association, log-odds, decay, trust, votes, tombstones, watermark) | `crowdmap/fusion.py` |
 | Per-class policy | `POLICIES` | `crowdmap/policy.py` |
+| Road graph / routing (tile builder + routing engine) | `build_graph`, `shortest_path` | `crowdmap/roadgraph.py` |
 | PostGIS + outbox | SQLite with the same schema (versions, tile change log, applied proposals) | `crowdmap/store.py` |
 | MQTT distribution | `SubscriptionHub` + WebSocket endpoint | `crowdmap/distribution.py` |
 | Map Query API | FastAPI | `crowdmap/api.py` |
 | Fleet simulator | Scripted city scenario | `crowdmap/simulator.py` |
 
-Out of scope for the prototype, covered by this design: multi-node deployment, map-matching against a real road graph, polyline features, tile snapshot building and CDN, certificate-based identity, and the human review UI.
+The prototype **does** implement polyline road geometry and lane markings, road connectivity (a graph with shared intersections), closure-aware routing, and lane-level attributes.
+
+Out of scope for the prototype, covered by this design:
+- multi-node deployment
+- HMM map-matching of raw GPS traces against an existing base map (the prototype fuses the polylines that vehicles report)
+- tile snapshot building and CDN
+- certificate-based identity and TLS termination
+- the human review UI
 
 ---
 
@@ -601,15 +636,18 @@ Out of scope for the prototype, covered by this design: multi-node deployment, m
 
 | # | Requirement | Design section | Prototype |
 |---|---|---|---|
+| — | Observation types: road geometry and connectivity | §6.3, §6.3a | `ROAD_GEOMETRY` polylines, `roadgraph.py`, `GET /v1/graph` |
+| — | Observation types: lane markings and lane-level information | §6.3, §6.3a | `LANE_MARKING` + `lane_index`, lane count per road |
+| — | Observation types: speed limits, signs, potholes, closures, construction, obstacles | §6.6 | `policy.py` (one policy per class) |
 | F1 | Ingest from a large fleet | §2, §4.1, §9 | `POST /v1/observations:batch`, `bus.py` |
 | F2 | Validate and process | §6.2 | `validation.py` |
 | F3 | Duplicates, delays, noise, conflicts | §6.4–6.8 | `validation.py`, `fusion.py` (dedup, decay, tombstones, quorum, votes) |
 | F4 | Correlate across vehicles | §6.3–6.4 | `fusion.py` association + distinct-vehicle quorum |
 | F5 | New, update or invalid | §6.7 | `fusion.py` decide / expire |
 | F6 | Latest trusted map | §5, §7 | `store.py` features table |
-| F7 | Propagate to subscribers | §3, §4.3 | `distribution.py`, WebSocket `/v1/subscribe` |
+| F7 | Propagate to subscribers | §3, §4.3 | `distribution.py`, WebSocket `/v1/subscribe`; the vehicle reroutes (`VehicleAgent.route`) |
 | F8 | Temporary and permanent changes | §6.6, §6.9 | `policy.py` lifecycle + half-life |
-| F9 | Region retrieval | §4.2 | `GET /v1/features?bbox`, `GET /v1/tiles/...` |
+| F9 | Region retrieval | §4.2 | `GET /v1/features?bbox`, `GET /v1/tiles/...`, `GET /v1/graph?bbox` |
 | F10 | History and audit | §5 | `GET /v1/features/{id}/history`, `GET /v1/map/as-of` |
 | NF | Availability, fault tolerance | §8.2 | Replay-safe idempotency (tested) |
 | NF | Horizontal scalability | §9 | Tile-partitioned log |
@@ -630,7 +668,7 @@ Out of scope for the prototype, covered by this design: multi-node deployment, m
 * **The cost of event sourcing:** storing every observation is expensive, but it is what makes the system auditable and lets us re-derive the map when algorithms improve. Both are explicit requirements.
 * **Eventual consistency across tiles:** accepted. Vehicles need local correctness, and cross-tile skew lasts only seconds.
 * **Future work:**
-  - learned (ML) association for polylines and lane geometry
+  - learned (ML) association for complex junctions and lane geometry
   - active sensing: ask vehicles routed near an uncertain feature to look and confirm
   - fusion with authoritative city feeds
   - per-region trust calibration

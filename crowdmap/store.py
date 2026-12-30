@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS features (
   lat REAL NOT NULL,
   lon REAL NOT NULL,
   attributes TEXT NOT NULL,
+  geometry TEXT,              -- polyline JSON (PostGIS: GEOGRAPHY(LINESTRING))
   confidence REAL NOT NULL,
   version INTEGER NOT NULL,
   valid_from REAL NOT NULL,
@@ -72,12 +73,13 @@ CREATE TABLE IF NOT EXISTS tile_changes (
 """
 
 _FEATURE_COLS = ("feature_id, track_id, type, lifecycle, status, tile_id, lat, lon, attributes, "
-                 "confidence, version, valid_from, valid_to, last_observed_at, updated_at")
+                 "geometry, confidence, version, valid_from, valid_to, last_observed_at, updated_at")
 
 
 def _feature_row(row: sqlite3.Row) -> Dict[str, Any]:
     d = dict(row)
     d["attributes"] = json.loads(d["attributes"])
+    d["geometry"] = json.loads(d["geometry"]) if d["geometry"] else None
     return d
 
 
@@ -102,20 +104,22 @@ class MapStore:
             valid_from = cur["valid_from"] if cur else p.first_seen
             valid_to = p.event_time if p.status == FeatureStatus.RETIRED else None
             track_id = p.track_id or (cur["track_id"] if cur else "")
+            geometry = [list(pt) for pt in p.geometry] if p.geometry else \
+                (json.loads(cur["geometry"]) if cur and cur["geometry"] else None)
             feature = {
                 "feature_id": p.feature_id, "track_id": track_id, "type": p.type.value,
                 "lifecycle": p.lifecycle.value, "status": p.status.value,
                 "tile_id": p.tile_id, "lat": p.lat, "lon": p.lon,
-                "attributes": p.attributes, "confidence": p.confidence,
+                "attributes": p.attributes, "geometry": geometry, "confidence": p.confidence,
                 "version": version, "valid_from": valid_from, "valid_to": valid_to,
                 "last_observed_at": p.last_seen, "updated_at": now,
             }
             c.execute(
                 f"INSERT OR REPLACE INTO features ({_FEATURE_COLS}) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (p.feature_id, track_id, p.type.value, p.lifecycle.value, p.status.value,
                  p.tile_id, p.lat, p.lon, json.dumps(p.attributes, sort_keys=True),
-                 p.confidence, version, valid_from, valid_to, p.last_seen, now))
+                 json.dumps(geometry) if geometry else None, p.confidence, version, valid_from, valid_to, p.last_seen, now))
             c.execute("INSERT OR IGNORE INTO tile_versions(tile_id, version) VALUES (?, 0)",
                       (p.tile_id,))
             c.execute("UPDATE tile_versions SET version = version + 1 WHERE tile_id=?",

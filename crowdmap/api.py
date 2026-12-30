@@ -16,6 +16,7 @@ from .auth import Principal
 from .geo import tiles_in_bbox
 from .models import ObservationBatch, OverrideRequest, UploadAck
 from .pipeline import Pipeline
+from .roadgraph import build_graph, nearest_node, shortest_path
 
 log = logging.getLogger("crowdmap.api")
 
@@ -126,6 +127,28 @@ def create_app(pipeline: Optional[Pipeline] = None, background: bool = True,
     async def tiles_for_bbox(bbox: str, _: Principal = Depends(principal)) -> Dict[str, Any]:
         ids = list(tiles_in_bbox(*_bbox(bbox)))
         return {"tiles": {t: pipe.store.tile_version(t) for t in ids}}
+
+    @app.get("/v1/graph")
+    async def graph(bbox: str, _: Principal = Depends(principal)) -> Dict[str, Any]:
+        """Road connectivity for a region: nodes, edges (with closures, hazards,
+        speed limit, lane info) and adjacency over passable edges."""
+        return build_graph(pipe.store.features_in_bbox(*_bbox(bbox)))
+
+    @app.get("/v1/route")
+    async def route(bbox: str, start: str = Query(..., alias="from"),
+                    end: str = Query(..., alias="to"),
+                    _: Principal = Depends(principal)) -> Dict[str, Any]:
+        try:
+            a = tuple(float(v) for v in start.split(","))
+            b = tuple(float(v) for v in end.split(","))
+        except ValueError:
+            raise HTTPException(400, "from/to must be lat,lon")
+        g = build_graph(pipe.store.features_in_bbox(*_bbox(bbox)))
+        src, dst = nearest_node(g, *a), nearest_node(g, *b)
+        path = shortest_path(g, src, dst) if src and dst else None
+        if path is None:
+            raise HTTPException(404, "no passable route")
+        return path
 
     # ----------------------------------------------------------- ops/admin
     @app.post("/v1/admin/features/{feature_id}/override")
